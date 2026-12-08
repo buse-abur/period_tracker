@@ -16,6 +16,7 @@ class PeriodTrackerApp extends StatelessWidget {
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         colorScheme: ColorScheme.fromSeed(seedColor: Colors.pink),
+        scaffoldBackgroundColor: const Color(0xFFFFF8FA),
         useMaterial3: true,
       ),
       home: const CalendarScreen(),
@@ -42,10 +43,12 @@ class _CalendarScreenState extends State<CalendarScreen> {
     _loadSavedDates();
   }
 
+  DateTime _normalize(DateTime d) => DateTime.utc(d.year, d.month, d.day);
+
   Future<void> _loadSavedDates() async {
     final dates = await DatabaseHelper.instance.getPeriodDates();
     setState(() {
-      _savedDates = dates;
+      _savedDates = dates.map(_normalize).toList()..sort();
     });
   }
 
@@ -53,23 +56,39 @@ class _CalendarScreenState extends State<CalendarScreen> {
     return _savedDates.any((savedDate) => isSameDay(savedDate, day));
   }
 
-  // Son 6 döngüye kadar olan aralıkların ortalamasını hesaplar
-  int _calculateAverageCycleLength() {
-    if (_savedDates.length < 2) {
-      return 28; // Yeterli veri yoksa standart 28 gün
+  // Ardışık işaretlenen günleri tek bir regl döngüsü (kümesi) olarak gruplar
+  List<List<DateTime>> _getCycleClusters() {
+    if (_savedDates.isEmpty) return [];
+
+    List<List<DateTime>> clusters = [];
+    List<DateTime> currentCluster = [_savedDates.first];
+
+    for (int i = 1; i < _savedDates.length; i++) {
+      final diff = _savedDates[i].difference(_savedDates[i - 1]).inDays;
+      if (diff <= 1) {
+        currentCluster.add(_savedDates[i]);
+      } else {
+        clusters.add(currentCluster);
+        currentCluster = [_savedDates[i]];
+      }
     }
+    clusters.add(currentCluster);
+    return clusters;
+  }
+
+  // Son 6 döngüye kadar olan başlangıç tarihleri arasındaki ortalama süreyi hesaplar
+  int _calculateAverageCycleLength() {
+    final clusters = _getCycleClusters();
+    if (clusters.length < 2) return 28;
 
     List<int> cycleLengths = [];
-    for (int i = 1; i < _savedDates.length; i++) {
-      final difference = _savedDates[i].difference(_savedDates[i - 1]).inDays;
-      if (difference > 0) {
-        cycleLengths.add(difference);
-      }
+    for (int i = 1; i < clusters.length; i++) {
+      final diff = clusters[i].first.difference(clusters[i - 1].first).inDays;
+      if (diff > 0) cycleLengths.add(diff);
     }
 
     if (cycleLengths.isEmpty) return 28;
 
-    // 6'dan fazla döngü varsa sadece son 6 döngüyü al
     final recentCycles = cycleLengths.length > 6
         ? cycleLengths.sublist(cycleLengths.length - 6)
         : cycleLengths;
@@ -78,21 +97,51 @@ class _CalendarScreenState extends State<CalendarScreen> {
     return (totalDays / recentCycles.length).round();
   }
 
-  DateTime? _getNextPredictedDate() {
-    if (_savedDates.isEmpty) return null;
-    final avgCycle = _calculateAverageCycleLength();
-    return _savedDates.last.add(Duration(days: avgCycle));
+  // Ortalama kanama (regl) süresini hesaplar
+  int _calculateAveragePeriodDuration() {
+    final clusters = _getCycleClusters();
+    if (clusters.isEmpty) return 5;
+
+    final recentClusters = clusters.length > 6
+        ? clusters.sublist(clusters.length - 6)
+        : clusters;
+
+    final totalDuration = recentClusters.fold<int>(0, (sum, c) => sum + c.length);
+    return (totalDuration / recentClusters.length).round();
   }
 
-  String _getPredictionSubtitle(DateTime predictedDate) {
-    final formattedDate = _formatReadableDate(predictedDate);
-    if (_savedDates.length < 2) {
-      return '$formattedDate (Standard 28-day cycle)';
-    }
+  DateTime? _getNextPredictedStart() {
+    final clusters = _getCycleClusters();
+    if (clusters.isEmpty) return null;
+    final avgCycle = _calculateAverageCycleLength();
+    return clusters.last.first.add(Duration(days: avgCycle));
+  }
 
-    final cycleCount = (_savedDates.length - 1) > 6 ? 6 : (_savedDates.length - 1);
-    final avgDays = _calculateAverageCycleLength();
-    return '$formattedDate ($avgDays-day avg from last $cycleCount ${cycleCount == 1 ? 'cycle' : 'cycles'})';
+  bool _isPredictedPeriodDay(DateTime day) {
+    final nextStart = _getNextPredictedStart();
+    if (nextStart == null) return false;
+    final duration = _calculateAveragePeriodDuration();
+
+    for (int i = 0; i < duration; i++) {
+      if (isSameDay(nextStart.add(Duration(days: i)), day)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Tahmini reglden ~14 gün önceki doğurganlık penceresini kontrol eder
+  bool _isFertileDay(DateTime day) {
+    final nextStart = _getNextPredictedStart();
+    if (nextStart == null) return false;
+    final ovulationDay = nextStart.subtract(const Duration(days: 14));
+
+    for (int i = -3; i <= 1; i++) {
+      if (isSameDay(ovulationDay.add(Duration(days: i)), day)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   Future<void> _toggleSelectedDate() async {
@@ -106,126 +155,396 @@ class _CalendarScreenState extends State<CalendarScreen> {
     await _loadSavedDates();
   }
 
+  Future<void> _logFiveDays() async {
+    if (_selectedDay == null) return;
+    for (int i = 0; i < 5; i++) {
+      await DatabaseHelper.instance.insertPeriodDate(_selectedDay!.add(Duration(days: i)));
+    }
+    await _loadSavedDates();
+  }
+
   String _formatReadableDate(DateTime date) {
     return '${date.day.toString().padLeft(2, '0')}.${date.month.toString().padLeft(2, '0')}.${date.year}';
   }
 
+  String _getCountdownText(DateTime nextDate) {
+    final today = _normalize(DateTime.now());
+    final diff = nextDate.difference(today).inDays;
+    if (diff > 0) return 'In $diff ${diff == 1 ? 'day' : 'days'}';
+    if (diff == 0) return 'Expected today';
+    return '${diff.abs()} ${diff.abs() == 1 ? 'day' : 'days'} late';
+  }
+
   @override
   Widget build(BuildContext context) {
-    final nextPredictedDate = _getNextPredictedDate();
+    final clusters = _getCycleClusters();
+    final nextPredictedStart = _getNextPredictedStart();
+    final avgCycle = _calculateAverageCycleLength();
+    final avgDuration = _calculateAveragePeriodDuration();
     final isSelectedSaved = _selectedDay != null && _isPeriodDay(_selectedDay!);
 
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Period Tracker'),
-        backgroundColor: Theme.of(context).colorScheme.inversePrimary,
-      ),
-      body: Padding(
-        padding: const EdgeInsets.all(16.0),
-        child: Column(
+        title: const Row(
           children: [
-            // Tahmin Bilgi Kartı
-            Card(
-              color: Colors.pink.shade50,
-              child: Padding(
-                padding: const EdgeInsets.all(16.0),
-                child: Row(
-                  children: [
-                    const Icon(Icons.auto_graph, color: Colors.pink, size: 32),
-                    const SizedBox(width: 16),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          const Text(
-                            'Next Predicted Period',
-                            style: TextStyle(fontWeight: FontWeight.bold, fontSize: 16),
+            Icon(Icons.favorite, color: Colors.pink, size: 22),
+            SizedBox(width: 8),
+            Text('Period Tracker', style: TextStyle(fontWeight: FontWeight.bold)),
+          ],
+        ),
+        backgroundColor: Colors.transparent,
+        elevation: 0,
+      ),
+      body: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            // 1. Üst Geri Sayım ve Tahmin Kartı (Gradient)
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(20),
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  colors: [Colors.pink.shade400, Colors.pink.shade700],
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                ),
+                borderRadius: BorderRadius.circular(20),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.pink.withValues(alpha: 0.25),
+                    blurRadius: 12,
+                    offset: const Offset(0, 6),
+                  ),
+                ],
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
+                      const Text(
+                        'NEXT PREDICTED PERIOD',
+                        style: TextStyle(
+                          color: Colors.white70,
+                          fontSize: 12,
+                          fontWeight: FontWeight.bold,
+                          letterSpacing: 1.1,
+                        ),
+                      ),
+                      if (nextPredictedStart != null)
+                        Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                          decoration: BoxDecoration(
+                            color: Colors.white.withValues(alpha: 0.2),
+                            borderRadius: BorderRadius.circular(20),
                           ),
-                          const SizedBox(height: 4),
-                          Text(
-                            nextPredictedDate != null
-                                ? _getPredictionSubtitle(nextPredictedDate)
-                                : 'Log your period start dates to see prediction',
-                            style: TextStyle(color: Colors.grey.shade800),
+                          child: Text(
+                            _getCountdownText(nextPredictedStart),
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontWeight: FontWeight.bold,
+                              fontSize: 12,
+                            ),
                           ),
-                        ],
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 10),
+                  Text(
+                    nextPredictedStart != null
+                        ? _formatReadableDate(nextPredictedStart)
+                        : 'No records yet',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 28,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  const SizedBox(height: 6),
+                  Text(
+                    clusters.length < 2
+                        ? 'Using standard 28-day cycle reference'
+                        : 'Based on last ${(clusters.length - 1) > 6 ? 6 : (clusters.length - 1)} recorded cycles',
+                    style: const TextStyle(color: Colors.white70, fontSize: 13),
+                  ),
+                ],
+              ),
+            ),
+
+            const SizedBox(height: 14),
+
+            // 2. İstatistik Kartları
+            Row(
+              children: [
+                Expanded(
+                  child: _buildStatCard(
+                    icon: Icons.loop,
+                    iconColor: Colors.pink,
+                    title: 'Avg Cycle',
+                    value: '$avgCycle Days',
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: _buildStatCard(
+                    icon: Icons.water_drop,
+                    iconColor: Colors.redAccent,
+                    title: 'Avg Period',
+                    value: '$avgDuration ${avgDuration == 1 ? 'Day' : 'Days'}',
+                  ),
+                ),
+              ],
+            ),
+
+            const SizedBox(height: 14),
+
+            // 3. Takvim Kartı ve Renk Açıklaması
+            Container(
+              padding: const EdgeInsets.fromLTRB(8, 4, 8, 14),
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(20),
+                border: Border.all(color: Colors.pink.shade100),
+              ),
+              child: Column(
+                children: [
+                  TableCalendar(
+                    firstDay: DateTime.utc(2020, 1, 1),
+                    lastDay: DateTime.utc(2030, 12, 31),
+                    focusedDay: _focusedDay,
+                    headerStyle: const HeaderStyle(
+                      formatButtonVisible: false,
+                      titleCentered: true,
+                      titleTextStyle: TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
+                    ),
+                    selectedDayPredicate: (day) => isSameDay(_selectedDay, day),
+                    onDaySelected: (selectedDay, focusedDay) {
+                      setState(() {
+                        _selectedDay = selectedDay;
+                        _focusedDay = focusedDay;
+                      });
+                    },
+                    calendarBuilders: CalendarBuilders(
+                      defaultBuilder: (context, day, focusedDay) {
+                        if (_isPeriodDay(day)) {
+                          return _buildDayCircle(day.day, Colors.pink, Colors.white, null);
+                        }
+                        if (_isPredictedPeriodDay(day)) {
+                          return _buildDayCircle(
+                            day.day,
+                            Colors.pink.shade50,
+                            Colors.pink,
+                            Border.all(color: Colors.pink, width: 1.5),
+                          );
+                        }
+                        if (_isFertileDay(day)) {
+                          return _buildDayCircle(
+                            day.day,
+                            Colors.purple.shade50,
+                            Colors.purple.shade700,
+                            null,
+                          );
+                        }
+                        return null;
+                      },
+                    ),
+                  ),
+                  const Divider(height: 20),
+                  // Renk Açıklaması (Legend)
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                    children: [
+                      _buildLegendItem(Colors.pink, null, 'Period'),
+                      _buildLegendItem(
+                        Colors.pink.shade50,
+                        Border.all(color: Colors.pink, width: 1.5),
+                        'Predicted',
+                      ),
+                      _buildLegendItem(Colors.purple.shade100, null, 'Fertile Window'),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+
+            const SizedBox(height: 16),
+
+            // 4. Gün İşaretleme Butonları
+            Row(
+              children: [
+                Expanded(
+                  flex: 2,
+                  child: SizedBox(
+                    height: 50,
+                    child: ElevatedButton.icon(
+                      onPressed: _toggleSelectedDate,
+                      style: ElevatedButton.styleFrom(
+                        backgroundColor: isSelectedSaved ? Colors.grey.shade300 : Colors.pink,
+                        foregroundColor: isSelectedSaved ? Colors.black87 : Colors.white,
+                        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                      ),
+                      icon: Icon(isSelectedSaved ? Icons.delete_outline : Icons.check_circle_outline),
+                      label: Text(
+                        isSelectedSaved ? 'Remove Day' : 'Log Period Day',
+                        style: const TextStyle(fontSize: 15, fontWeight: FontWeight.bold),
                       ),
                     ),
-                  ],
+                  ),
                 ),
-              ),
+                if (!isSelectedSaved) ...[
+                  const SizedBox(width: 10),
+                  Expanded(
+                    flex: 1,
+                    child: SizedBox(
+                      height: 50,
+                      child: OutlinedButton(
+                        onPressed: _logFiveDays,
+                        style: OutlinedButton.styleFrom(
+                          foregroundColor: Colors.pink,
+                          side: const BorderSide(color: Colors.pink, width: 1.5),
+                          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
+                        ),
+                        child: const Text(
+                          '+5 Days',
+                          style: TextStyle(fontWeight: FontWeight.bold),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ],
             ),
-            const SizedBox(height: 16),
-            // Takvim
-            TableCalendar(
-              firstDay: DateTime.utc(2020, 1, 1),
-              lastDay: DateTime.utc(2030, 12, 31),
-              focusedDay: _focusedDay,
-              selectedDayPredicate: (day) => isSameDay(_selectedDay, day),
-              onDaySelected: (selectedDay, focusedDay) {
-                setState(() {
-                  _selectedDay = selectedDay;
-                  _focusedDay = focusedDay;
-                });
-              },
-              calendarBuilders: CalendarBuilders(
-                defaultBuilder: (context, day, focusedDay) {
-                  // 1. Kaydedilmiş regl günleri (Koyu Pembe)
-                  if (_isPeriodDay(day)) {
-                    return Container(
-                      margin: const EdgeInsets.all(6.0),
-                      alignment: Alignment.center,
-                      decoration: const BoxDecoration(
-                        color: Colors.pink,
-                        shape: BoxShape.circle,
-                      ),
-                      child: Text(
-                        '${day.day}',
-                        style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
-                      ),
-                    );
-                  }
-                  // 2. Tahmini sonraki regl günü (Açık Pembe Çerçeveli)
-                  if (nextPredictedDate != null && isSameDay(nextPredictedDate, day)) {
-                    return Container(
-                      margin: const EdgeInsets.all(6.0),
-                      alignment: Alignment.center,
-                      decoration: BoxDecoration(
-                        color: Colors.pink.shade50,
-                        border: Border.all(color: Colors.pink, width: 2),
-                        shape: BoxShape.circle,
-                      ),
-                      child: Text(
-                        '${day.day}',
-                        style: const TextStyle(color: Colors.pink, fontWeight: FontWeight.bold),
-                      ),
-                    );
-                  }
-                  return null;
-                },
+
+            // 5. Geçmiş Döngüler Listesi
+            if (clusters.isNotEmpty) ...[
+              const SizedBox(height: 24),
+              const Text(
+                'Cycle History',
+                style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
               ),
-            ),
-            const Spacer(),
-            // Kaydet / Sil Butonu
-            SizedBox(
-              width: double.infinity,
-              height: 50,
-              child: ElevatedButton.icon(
-                onPressed: _toggleSelectedDate,
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: isSelectedSaved ? Colors.grey.shade300 : Colors.pink,
-                  foregroundColor: isSelectedSaved ? Colors.black87 : Colors.white,
-                ),
-                icon: Icon(isSelectedSaved ? Icons.delete_outline : Icons.check),
-                label: Text(
-                  isSelectedSaved ? 'Remove Period Start Date' : 'Log Period Start Date',
-                  style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-                ),
-              ),
-            ),
+              const SizedBox(height: 8),
+              ...clusters.reversed.toList().asMap().entries.map((entry) {
+                final index = entry.key;
+                final cluster = entry.value;
+                final reversedClusters = clusters.reversed.toList();
+                int? cycleDiff;
+                if (index + 1 < reversedClusters.length) {
+                  cycleDiff = cluster.first.difference(reversedClusters[index + 1].first).inDays;
+                }
+
+                return Card(
+                  color: Colors.white,
+                  elevation: 0,
+                  margin: const EdgeInsets.only(bottom: 8),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(12),
+                    side: BorderSide(color: Colors.grey.shade200),
+                  ),
+                  child: ListTile(
+                    leading: CircleAvatar(
+                      backgroundColor: Colors.pink.shade50,
+                      child: const Icon(Icons.water_drop, color: Colors.pink, size: 20),
+                    ),
+                    title: Text(
+                      'Started: ${_formatReadableDate(cluster.first)}',
+                      style: const TextStyle(fontWeight: FontWeight.w600),
+                    ),
+                    subtitle: Text(
+                      'Duration: ${cluster.length} ${cluster.length == 1 ? 'day' : 'days'}',
+                    ),
+                    trailing: cycleDiff != null
+                        ? Container(
+                            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                            decoration: BoxDecoration(
+                              color: Colors.pink.shade50,
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Text(
+                              '$cycleDiff-day cycle',
+                              style: const TextStyle(
+                                color: Colors.pink,
+                                fontWeight: FontWeight.bold,
+                                fontSize: 12,
+                              ),
+                            ),
+                          )
+                        : const Text('First log', style: TextStyle(color: Colors.grey, fontSize: 12)),
+                  ),
+                );
+              }),
+            ],
           ],
         ),
       ),
+    );
+  }
+
+  Widget _buildStatCard({
+    required IconData icon,
+    required Color iconColor,
+    required String title,
+    required String value,
+  }) {
+    return Container(
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: Colors.pink.shade100),
+      ),
+      child: Row(
+        children: [
+          Container(
+            padding: const EdgeInsets.all(8),
+            decoration: BoxDecoration(
+              color: iconColor.withValues(alpha: 0.1),
+              borderRadius: BorderRadius.circular(10),
+            ),
+            child: Icon(icon, color: iconColor, size: 20),
+          ),
+          const SizedBox(width: 12),
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(title, style: TextStyle(color: Colors.grey.shade600, fontSize: 12)),
+              Text(value, style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 16)),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildDayCircle(int day, Color bg, Color textColor, BoxBorder? border) {
+    return Container(
+      margin: const EdgeInsets.all(6.0),
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: bg,
+        border: border,
+        shape: BoxShape.circle,
+      ),
+      child: Text(
+        '$day',
+        style: TextStyle(color: textColor, fontWeight: FontWeight.bold),
+      ),
+    );
+  }
+
+  Widget _buildLegendItem(Color color, BoxBorder? border, String label) {
+    return Row(
+      children: [
+        Container(
+          width: 12,
+          height: 12,
+          decoration: BoxDecoration(color: color, border: border, shape: BoxShape.circle),
+        ),
+        const SizedBox(width: 6),
+        Text(label, style: TextStyle(fontSize: 12, color: Colors.grey.shade700)),
+      ],
     );
   }
 }
