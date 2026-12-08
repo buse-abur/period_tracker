@@ -53,11 +53,46 @@ class _CalendarScreenState extends State<CalendarScreen> {
     return _savedDates.any((savedDate) => isSameDay(savedDate, day));
   }
 
-  // MVP: En son kaydedilen tarihe standart 28 gün ekleyerek tahmin üretir
+  // Son 6 döngüye kadar olan aralıkların ortalamasını hesaplar
+  int _calculateAverageCycleLength() {
+    if (_savedDates.length < 2) {
+      return 28; // Yeterli veri yoksa standart 28 gün
+    }
+
+    List<int> cycleLengths = [];
+    for (int i = 1; i < _savedDates.length; i++) {
+      final difference = _savedDates[i].difference(_savedDates[i - 1]).inDays;
+      if (difference > 0) {
+        cycleLengths.add(difference);
+      }
+    }
+
+    if (cycleLengths.isEmpty) return 28;
+
+    // 6'dan fazla döngü varsa sadece son 6 döngüyü al
+    final recentCycles = cycleLengths.length > 6
+        ? cycleLengths.sublist(cycleLengths.length - 6)
+        : cycleLengths;
+
+    final totalDays = recentCycles.reduce((a, b) => a + b);
+    return (totalDays / recentCycles.length).round();
+  }
+
   DateTime? _getNextPredictedDate() {
     if (_savedDates.isEmpty) return null;
-    final lastPeriodDate = _savedDates.last;
-    return lastPeriodDate.add(const Duration(days: 28));
+    final avgCycle = _calculateAverageCycleLength();
+    return _savedDates.last.add(Duration(days: avgCycle));
+  }
+
+  String _getPredictionSubtitle(DateTime predictedDate) {
+    final formattedDate = _formatReadableDate(predictedDate);
+    if (_savedDates.length < 2) {
+      return '$formattedDate (Standard 28-day cycle)';
+    }
+
+    final cycleCount = (_savedDates.length - 1) > 6 ? 6 : (_savedDates.length - 1);
+    final avgDays = _calculateAverageCycleLength();
+    return '$formattedDate ($avgDays-day avg from last $cycleCount ${cycleCount == 1 ? 'cycle' : 'cycles'})';
   }
 
   Future<void> _toggleSelectedDate() async {
@@ -96,7 +131,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
                 padding: const EdgeInsets.all(16.0),
                 child: Row(
                   children: [
-                    const Icon(Icons.calendar_month, color: Colors.pink, size: 32),
+                    const Icon(Icons.auto_graph, color: Colors.pink, size: 32),
                     const SizedBox(width: 16),
                     Expanded(
                       child: Column(
@@ -109,8 +144,8 @@ class _CalendarScreenState extends State<CalendarScreen> {
                           const SizedBox(height: 4),
                           Text(
                             nextPredictedDate != null
-                                ? '${_formatReadableDate(nextPredictedDate)} (28-day cycle)'
-                                : 'Log your last period start date to see prediction',
+                                ? _getPredictionSubtitle(nextPredictedDate)
+                                : 'Log your period start dates to see prediction',
                             style: TextStyle(color: Colors.grey.shade800),
                           ),
                         ],
@@ -135,6 +170,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
               },
               calendarBuilders: CalendarBuilders(
                 defaultBuilder: (context, day, focusedDay) {
+                  // 1. Kaydedilmiş regl günleri (Koyu Pembe)
                   if (_isPeriodDay(day)) {
                     return Container(
                       margin: const EdgeInsets.all(6.0),
@@ -146,6 +182,22 @@ class _CalendarScreenState extends State<CalendarScreen> {
                       child: Text(
                         '${day.day}',
                         style: const TextStyle(color: Colors.white, fontWeight: FontWeight.bold),
+                      ),
+                    );
+                  }
+                  // 2. Tahmini sonraki regl günü (Açık Pembe Çerçeveli)
+                  if (nextPredictedDate != null && isSameDay(nextPredictedDate, day)) {
+                    return Container(
+                      margin: const EdgeInsets.all(6.0),
+                      alignment: Alignment.center,
+                      decoration: BoxDecoration(
+                        color: Colors.pink.shade50,
+                        border: Border.all(color: Colors.pink, width: 2),
+                        shape: BoxShape.circle,
+                      ),
+                      child: Text(
+                        '${day.day}',
+                        style: const TextStyle(color: Colors.pink, fontWeight: FontWeight.bold),
                       ),
                     );
                   }
