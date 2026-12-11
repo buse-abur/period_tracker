@@ -36,7 +36,7 @@
 
 ```bash
 # 1. Clone the repository
-git clone [https://github.com/buse-abur/period_tracker.git](https://github.com/buse-abur/period_tracker.git)
+git clone https://github.com/buse-abur/period_tracker.git
 cd period_tracker
 
 # 2. Install dependencies
@@ -44,11 +44,17 @@ flutter pub get
 
 # 3. Run the application (Windows / Android / iOS)
 flutter run -d windows
+```
 
-📁 Project Structure
+---
+
+## 📁 Project Structure
+
+```text
 lib/
 ├── main.dart             # Main UI, cycle prediction engine, and botanical shader layers
 ├── flower_themes.dart    # Floral theme definitions, color palettes, and asset mappings
 └── database_helper.dart  # Local SQLite database operations (profile, period dates, daily logs)
 assets/
 └── images/               # High-resolution botanical flower assets
+```
