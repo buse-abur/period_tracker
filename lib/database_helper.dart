@@ -1,10 +1,47 @@
-﻿import 'dart:io';
+﻿import 'package:flutter/foundation.dart';
 import 'package:path/path.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+
+class UserProfile {
+  final String name;
+  final DateTime? birthDate;
+  final int defaultPeriodDuration;
+  final int defaultCycleLength;
+  final String selectedFlowerId;
+
+  const UserProfile({
+    required this.name,
+    this.birthDate,
+    this.defaultPeriodDuration = 5,
+    this.defaultCycleLength = 28,
+    this.selectedFlowerId = 'sakayik',
+  });
+
+  UserProfile copyWith({
+    String? name,
+    DateTime? birthDate,
+    int? defaultPeriodDuration,
+    int? defaultCycleLength,
+    String? selectedFlowerId,
+  }) {
+    return UserProfile(
+      name: name ?? this.name,
+      birthDate: birthDate ?? this.birthDate,
+      defaultPeriodDuration:
+          defaultPeriodDuration ?? this.defaultPeriodDuration,
+      defaultCycleLength: defaultCycleLength ?? this.defaultCycleLength,
+      selectedFlowerId: selectedFlowerId ?? this.selectedFlowerId,
+    );
+  }
+}
 
 class DatabaseHelper {
   static final DatabaseHelper instance = DatabaseHelper._init();
   static Database? _database;
+
+  static final List<DateTime> _webMemoryDates = [];
+  static final Map<String, Map<String, dynamic>> _webMemoryLogs = {};
+  static UserProfile? _webMemoryProfile;
 
   DatabaseHelper._init();
 
@@ -15,7 +52,10 @@ class DatabaseHelper {
   }
 
   Future<Database> _initDB(String filePath) async {
-    if (Platform.isWindows || Platform.isLinux || Platform.isMacOS) {
+    if (!kIsWeb &&
+        (defaultTargetPlatform == TargetPlatform.windows ||
+            defaultTargetPlatform == TargetPlatform.linux ||
+            defaultTargetPlatform == TargetPlatform.macOS)) {
       sqfliteFfiInit();
       databaseFactory = databaseFactoryFfi;
     }
@@ -38,14 +78,14 @@ class DatabaseHelper {
         start_date TEXT NOT NULL UNIQUE
       )
     ''');
-    await _createDailyLogsTable(db);
+    await _createExtraTables(db);
   }
 
   Future<void> _onOpen(Database db) async {
-    await _createDailyLogsTable(db);
+    await _createExtraTables(db);
   }
 
-  Future<void> _createDailyLogsTable(Database db) async {
+  Future<void> _createExtraTables(Database db) async {
     await db.execute('''
       CREATE TABLE IF NOT EXISTS daily_logs (
         log_date TEXT PRIMARY KEY,
@@ -53,9 +93,67 @@ class DatabaseHelper {
         symptoms TEXT
       )
     ''');
+    await db.execute('''
+      CREATE TABLE IF NOT EXISTS user_profile (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        name TEXT NOT NULL,
+        birth_date TEXT,
+        default_period_duration INTEGER NOT NULL,
+        default_cycle_length INTEGER NOT NULL,
+        selected_flower_id TEXT NOT NULL
+      )
+    ''');
+  }
+
+  Future<UserProfile?> getUserProfile() async {
+    if (kIsWeb) {
+      return _webMemoryProfile;
+    }
+    final db = await instance.database;
+    final result = await db.query('user_profile', where: 'id = 1');
+    if (result.isEmpty) return null;
+
+    final row = result.first;
+    final birthStr = row['birth_date'] as String?;
+    return UserProfile(
+      name: row['name'] as String,
+      birthDate:
+          (birthStr != null && birthStr.isNotEmpty) ? DateTime.parse(birthStr) : null,
+      defaultPeriodDuration: (row['default_period_duration'] as int?) ?? 5,
+      defaultCycleLength: (row['default_cycle_length'] as int?) ?? 28,
+      selectedFlowerId: (row['selected_flower_id'] as String?) ?? 'sakayik',
+    );
+  }
+
+  Future<void> saveUserProfile(UserProfile profile) async {
+    if (kIsWeb) {
+      _webMemoryProfile = profile;
+      return;
+    }
+    final db = await instance.database;
+    await db.insert(
+      'user_profile',
+      {
+        'id': 1,
+        'name': profile.name,
+        'birth_date':
+            profile.birthDate != null ? formatDate(profile.birthDate!) : '',
+        'default_period_duration': profile.defaultPeriodDuration,
+        'default_cycle_length': profile.defaultCycleLength,
+        'selected_flower_id': profile.selectedFlowerId,
+      },
+      conflictAlgorithm: ConflictAlgorithm.replace,
+    );
   }
 
   Future<void> insertPeriodDate(DateTime date) async {
+    if (kIsWeb) {
+      if (!_webMemoryDates.any((d) =>
+          d.year == date.year && d.month == date.month && d.day == date.day)) {
+        _webMemoryDates.add(DateTime(date.year, date.month, date.day));
+      }
+      return;
+    }
     final db = await instance.database;
     final dateString = formatDate(date);
     await db.insert(
@@ -66,6 +164,11 @@ class DatabaseHelper {
   }
 
   Future<void> deletePeriodDate(DateTime date) async {
+    if (kIsWeb) {
+      _webMemoryDates.removeWhere((d) =>
+          d.year == date.year && d.month == date.month && d.day == date.day);
+      return;
+    }
     final db = await instance.database;
     final dateString = formatDate(date);
     await db.delete(
@@ -76,17 +179,35 @@ class DatabaseHelper {
   }
 
   Future<List<DateTime>> getPeriodDates() async {
+    if (kIsWeb) {
+      return List<DateTime>.from(_webMemoryDates);
+    }
     final db = await instance.database;
     final result = await db.query('periods', orderBy: 'start_date ASC');
-    return result.map((json) => DateTime.parse(json['start_date'] as String)).toList();
+    return result
+        .map((json) => DateTime.parse(json['start_date'] as String))
+        .toList();
   }
 
-  Future<void> saveDailyLog(DateTime date, String? mood, List<String> symptoms) async {
-    final db = await instance.database;
+  Future<void> saveDailyLog(
+      DateTime date, String? mood, List<String> symptoms) async {
     final dateString = formatDate(date);
+    if (kIsWeb) {
+      if ((mood == null || mood.isEmpty) && symptoms.isEmpty) {
+        _webMemoryLogs.remove(dateString);
+      } else {
+        _webMemoryLogs[dateString] = {
+          'mood': mood,
+          'symptoms': List<String>.from(symptoms),
+        };
+      }
+      return;
+    }
 
+    final db = await instance.database;
     if ((mood == null || mood.isEmpty) && symptoms.isEmpty) {
-      await db.delete('daily_logs', where: 'log_date = ?', whereArgs: [dateString]);
+      await db.delete('daily_logs',
+          where: 'log_date = ?', whereArgs: [dateString]);
       return;
     }
 
@@ -102,6 +223,9 @@ class DatabaseHelper {
   }
 
   Future<Map<String, Map<String, dynamic>>> getDailyLogs() async {
+    if (kIsWeb) {
+      return Map<String, Map<String, dynamic>>.from(_webMemoryLogs);
+    }
     final db = await instance.database;
     final result = await db.query('daily_logs');
     final Map<String, Map<String, dynamic>> logsMap = {};
@@ -122,7 +246,6 @@ class DatabaseHelper {
 
   String formatDate(DateTime date) {
     return '${date.year.toString().padLeft(4, '0')}-'
-        '${date.month.toString().padLeft(2, '0')}-'
-        '${date.day.toString().padLeft(2, '0')}';
+        '${date.month.toString().padLeft(2, '0')}-' '${date.day.toString().padLeft(2, '0')}';
   }
 }
