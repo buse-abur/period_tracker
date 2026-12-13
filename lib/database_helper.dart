@@ -1,6 +1,7 @@
 ﻿import 'package:flutter/foundation.dart';
 import 'package:path/path.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
 
 class UserProfile {
   final String name;
@@ -44,6 +45,9 @@ class DatabaseHelper {
   static UserProfile? _webMemoryProfile;
 
   DatabaseHelper._init();
+
+  SupabaseClient get _supabase => Supabase.instance.client;
+  String? get _currentUserId => _supabase.auth.currentUser?.id;
 
   Future<Database> get database async {
     if (_database != null) return _database!;
@@ -105,10 +109,53 @@ class DatabaseHelper {
     ''');
   }
 
+  /// Oturum kapatıldığında veya hesap silindiğinde yerel önbelleği temizler
+  Future<void> clearLocalData() async {
+    _webMemoryDates.clear();
+    _webMemoryLogs.clear();
+    _webMemoryProfile = null;
+    if (kIsWeb) return;
+
+    final db = await instance.database;
+    await db.delete('periods');
+    await db.delete('daily_logs');
+    await db.delete('user_profile');
+  }
+
+  // --- PROFIL İŞLEMLERİ ---
+
   Future<UserProfile?> getUserProfile() async {
-    if (kIsWeb) {
-      return _webMemoryProfile;
+    final uid = _currentUserId;
+    if (uid != null) {
+      try {
+        final data = await _supabase
+            .from('profiles')
+            .select()
+            .eq('user_id', uid)
+            .maybeSingle();
+
+        if (data != null) {
+          final birthStr = data['birth_date'] as String?;
+          final profile = UserProfile(
+            name: (data['name'] as String?) ?? 'Kendini her zaman çok sev',
+            birthDate: (birthStr != null && birthStr.isNotEmpty)
+                ? DateTime.parse(birthStr)
+                : null,
+            defaultPeriodDuration:
+                (data['default_period_duration'] as int?) ?? 5,
+            defaultCycleLength: (data['default_cycle_length'] as int?) ?? 28,
+            selectedFlowerId:
+                (data['selected_flower_id'] as String?) ?? 'sakayik',
+          );
+          await _saveProfileLocalOnly(profile);
+          return profile;
+        }
+      } catch (e) {
+        debugPrint('Supabase profil okuma hatası: $e');
+      }
     }
+
+    if (kIsWeb) return _webMemoryProfile;
     final db = await instance.database;
     final result = await db.query('user_profile', where: 'id = 1');
     if (result.isEmpty) return null;
@@ -117,8 +164,9 @@ class DatabaseHelper {
     final birthStr = row['birth_date'] as String?;
     return UserProfile(
       name: row['name'] as String,
-      birthDate:
-          (birthStr != null && birthStr.isNotEmpty) ? DateTime.parse(birthStr) : null,
+      birthDate: (birthStr != null && birthStr.isNotEmpty)
+          ? DateTime.parse(birthStr)
+          : null,
       defaultPeriodDuration: (row['default_period_duration'] as int?) ?? 5,
       defaultCycleLength: (row['default_cycle_length'] as int?) ?? 28,
       selectedFlowerId: (row['selected_flower_id'] as String?) ?? 'sakayik',
@@ -126,6 +174,28 @@ class DatabaseHelper {
   }
 
   Future<void> saveUserProfile(UserProfile profile) async {
+    await _saveProfileLocalOnly(profile);
+
+    final uid = _currentUserId;
+    if (uid != null) {
+      try {
+        await _supabase.from('profiles').upsert({
+          'user_id': uid,
+          'name': profile.name,
+          'birth_date':
+              profile.birthDate != null ? formatDate(profile.birthDate!) : null,
+          'default_period_duration': profile.defaultPeriodDuration,
+          'default_cycle_length': profile.defaultCycleLength,
+          'selected_flower_id': profile.selectedFlowerId,
+          'updated_at': DateTime.now().toIso8601String(),
+        });
+      } catch (e) {
+        debugPrint('Supabase profil kaydetme hatası: $e');
+      }
+    }
+  }
+
+  Future<void> _saveProfileLocalOnly(UserProfile profile) async {
     if (kIsWeb) {
       _webMemoryProfile = profile;
       return;
@@ -146,42 +216,97 @@ class DatabaseHelper {
     );
   }
 
+  // --- REGL TARİHLERİ ---
+
   Future<void> insertPeriodDate(DateTime date) async {
+    final dateString = formatDate(date);
     if (kIsWeb) {
       if (!_webMemoryDates.any((d) =>
           d.year == date.year && d.month == date.month && d.day == date.day)) {
         _webMemoryDates.add(DateTime(date.year, date.month, date.day));
       }
-      return;
+    } else {
+      final db = await instance.database;
+      await db.insert(
+        'periods',
+        {'start_date': dateString},
+        conflictAlgorithm: ConflictAlgorithm.replace,
+      );
     }
-    final db = await instance.database;
-    final dateString = formatDate(date);
-    await db.insert(
-      'periods',
-      {'start_date': dateString},
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
+
+    final uid = _currentUserId;
+    if (uid != null) {
+      try {
+        await _supabase.from('period_dates').upsert(
+          {'user_id': uid, 'period_date': dateString},
+          onConflict: 'user_id,period_date',
+        );
+      } catch (e) {
+        debugPrint('Supabase tarih ekleme hatası: $e');
+      }
+    }
   }
 
   Future<void> deletePeriodDate(DateTime date) async {
+    final dateString = formatDate(date);
     if (kIsWeb) {
       _webMemoryDates.removeWhere((d) =>
           d.year == date.year && d.month == date.month && d.day == date.day);
-      return;
+    } else {
+      final db = await instance.database;
+      await db.delete(
+        'periods',
+        where: 'start_date = ?',
+        whereArgs: [dateString],
+      );
     }
-    final db = await instance.database;
-    final dateString = formatDate(date);
-    await db.delete(
-      'periods',
-      where: 'start_date = ?',
-      whereArgs: [dateString],
-    );
+
+    final uid = _currentUserId;
+    if (uid != null) {
+      try {
+        await _supabase
+            .from('period_dates')
+            .delete()
+            .eq('user_id', uid)
+            .eq('period_date', dateString);
+      } catch (e) {
+        debugPrint('Supabase tarih silme hatası: $e');
+      }
+    }
   }
 
   Future<List<DateTime>> getPeriodDates() async {
-    if (kIsWeb) {
-      return List<DateTime>.from(_webMemoryDates);
+    final uid = _currentUserId;
+    if (uid != null) {
+      try {
+        final rows = await _supabase
+            .from('period_dates')
+            .select('period_date')
+            .eq('user_id', uid)
+            .order('period_date', ascending: true);
+
+        final cloudDates = (rows as List)
+            .map((r) => DateTime.parse(r['period_date'] as String))
+            .toList();
+
+        if (!kIsWeb) {
+          final db = await instance.database;
+          await db.delete('periods');
+          for (final d in cloudDates) {
+            await db.insert(
+              'periods',
+              {'start_date': formatDate(d)},
+              conflictAlgorithm: ConflictAlgorithm.replace,
+            );
+          }
+        }
+        return cloudDates;
+      } catch (e) {
+        debugPrint('Supabase tarih okuma hatası: $e');
+      }
     }
+
+    if (kIsWeb) return List<DateTime>.from(_webMemoryDates);
     final db = await instance.database;
     final result = await db.query('periods', orderBy: 'start_date ASC');
     return result
@@ -189,11 +314,15 @@ class DatabaseHelper {
         .toList();
   }
 
+  // --- GÜNLÜK SEMPTOM & RUH HALİ KAYITLARI ---
+
   Future<void> saveDailyLog(
       DateTime date, String? mood, List<String> symptoms) async {
     final dateString = formatDate(date);
+    final isEmptyLog = (mood == null || mood.isEmpty) && symptoms.isEmpty;
+
     if (kIsWeb) {
-      if ((mood == null || mood.isEmpty) && symptoms.isEmpty) {
+      if (isEmptyLog) {
         _webMemoryLogs.remove(dateString);
       } else {
         _webMemoryLogs[dateString] = {
@@ -201,31 +330,81 @@ class DatabaseHelper {
           'symptoms': List<String>.from(symptoms),
         };
       }
-      return;
+    } else {
+      final db = await instance.database;
+      if (isEmptyLog) {
+        await db.delete('daily_logs',
+            where: 'log_date = ?', whereArgs: [dateString]);
+      } else {
+        await db.insert(
+          'daily_logs',
+          {
+            'log_date': dateString,
+            'mood': mood ?? '',
+            'symptoms': symptoms.join(','),
+          },
+          conflictAlgorithm: ConflictAlgorithm.replace,
+        );
+      }
     }
 
-    final db = await instance.database;
-    if ((mood == null || mood.isEmpty) && symptoms.isEmpty) {
-      await db.delete('daily_logs',
-          where: 'log_date = ?', whereArgs: [dateString]);
-      return;
+    final uid = _currentUserId;
+    if (uid != null) {
+      try {
+        if (isEmptyLog) {
+          await _supabase
+              .from('daily_logs')
+              .delete()
+              .eq('user_id', uid)
+              .eq('log_date', dateString);
+        } else {
+          await _supabase.from('daily_logs').upsert(
+            {
+              'user_id': uid,
+              'log_date': dateString,
+              'mood': mood ?? '',
+              'symptoms': symptoms,
+              'updated_at': DateTime.now().toIso8601String(),
+            },
+            onConflict: 'user_id,log_date',
+          );
+        }
+      } catch (e) {
+        debugPrint('Supabase günlük kayıt hatası: $e');
+      }
     }
-
-    await db.insert(
-      'daily_logs',
-      {
-        'log_date': dateString,
-        'mood': mood ?? '',
-        'symptoms': symptoms.join(','),
-      },
-      conflictAlgorithm: ConflictAlgorithm.replace,
-    );
   }
 
   Future<Map<String, Map<String, dynamic>>> getDailyLogs() async {
-    if (kIsWeb) {
-      return Map<String, Map<String, dynamic>>.from(_webMemoryLogs);
+    final uid = _currentUserId;
+    if (uid != null) {
+      try {
+        final rows = await _supabase
+            .from('daily_logs')
+            .select('log_date, mood, symptoms')
+            .eq('user_id', uid);
+
+        final Map<String, Map<String, dynamic>> logsMap = {};
+        for (final row in (rows as List)) {
+          final dateStr = row['log_date'] as String;
+          final moodStr = row['mood'] as String?;
+          final rawSymptoms = row['symptoms'];
+          final symptomList = rawSymptoms is List
+              ? rawSymptoms.map((e) => e.toString()).toList()
+              : <String>[];
+
+          logsMap[dateStr] = {
+            'mood': (moodStr != null && moodStr.isNotEmpty) ? moodStr : null,
+            'symptoms': symptomList,
+          };
+        }
+        return logsMap;
+      } catch (e) {
+        debugPrint('Supabase günlük okuma hatası: $e');
+      }
     }
+
+    if (kIsWeb) return Map<String, Map<String, dynamic>>.from(_webMemoryLogs);
     final db = await instance.database;
     final result = await db.query('daily_logs');
     final Map<String, Map<String, dynamic>> logsMap = {};
@@ -246,6 +425,7 @@ class DatabaseHelper {
 
   String formatDate(DateTime date) {
     return '${date.year.toString().padLeft(4, '0')}-'
-        '${date.month.toString().padLeft(2, '0')}-' '${date.day.toString().padLeft(2, '0')}';
+        '${date.month.toString().padLeft(2, '0')}-'
+        '${date.day.toString().padLeft(2, '0')}';
   }
 }

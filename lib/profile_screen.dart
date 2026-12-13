@@ -1,6 +1,7 @@
 import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:supabase_flutter/supabase_flutter.dart';
+import 'database_helper.dart';
 
 class ProfileScreen extends StatefulWidget {
   final String initialName;
@@ -173,9 +174,58 @@ class _ProfileScreenState extends State<ProfileScreen> {
   }
 
   Future<void> _signOut() async {
+    await DatabaseHelper.instance.clearLocalData();
     await _supabase.auth.signOut();
     if (mounted) {
       Navigator.of(context).popUntil((route) => route.isFirst);
+    }
+  }
+
+  Future<void> _deleteAccount() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        backgroundColor: const Color(0xFF1A1226),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(22),
+          side: const BorderSide(color: Color(0xFFFF7A90), width: 0.8),
+        ),
+        title: const Text(
+          'Hesabı Kalıcı Olarak Sil',
+          style: TextStyle(color: Colors.white, fontSize: 18),
+        ),
+        content: const Text(
+          'KVKK kapsamında tüm döngü geçmişin, günlük kayıtların ve hesabın kalıcı olarak silinecek. Bu işlem geri alınamaz.',
+          style: TextStyle(color: Colors.white70, fontSize: 13.5),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Vazgeç', style: TextStyle(color: Colors.white60)),
+          ),
+          ElevatedButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            style: ElevatedButton.styleFrom(
+              backgroundColor: const Color(0xFFFF7A90),
+              foregroundColor: const Color(0xFF140B1C),
+            ),
+            child: const Text('Evet, Tümünü Sil'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed != true) return;
+
+    try {
+      await _supabase.rpc('delete_user_account');
+      await DatabaseHelper.instance.clearLocalData();
+      await _supabase.auth.signOut();
+      if (mounted) {
+        Navigator.of(context).popUntil((route) => route.isFirst);
+      }
+    } catch (_) {
+      _showSnack('Hesap silinirken bir hata oluştu.');
     }
   }
 
@@ -485,6 +535,22 @@ class _ProfileScreenState extends State<ProfileScreen> {
                                 ),
                               ),
                               onTap: _signOut,
+                            ),
+                            Divider(color: Colors.white.withValues(alpha: 0.1)),
+                            ListTile(
+                              contentPadding: EdgeInsets.zero,
+                              leading: const Icon(
+                                Icons.delete_forever_rounded,
+                                color: Colors.redAccent,
+                              ),
+                              title: const Text(
+                                'Hesabımı ve Tüm Verilerimi Sil',
+                                style: TextStyle(
+                                  color: Colors.redAccent,
+                                  fontSize: 13.5,
+                                ),
+                              ),
+                              onTap: _deleteAccount,
                             ),
                           ],
                         ),
