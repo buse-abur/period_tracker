@@ -1,10 +1,20 @@
-import 'dart:math';
+﻿import 'dart:math';
 import 'dart:ui';
 import 'package:flutter/material.dart';
 import 'package:table_calendar/table_calendar.dart';
 import 'database_helper.dart';
+import 'package:supabase_flutter/supabase_flutter.dart';
+import 'login_screen.dart';
+import 'profile_screen.dart';
 
-void main() {
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+
+  await Supabase.initialize(
+  url: 'https://wdnaznvzeqykgalraftj.supabase.co',
+  publishableKey: 'sb_publishable_uMgRVOGrnNVU-A5r9k1AHA_o7DrrzMy',
+);
+
   runApp(const PeriodTrackerApp());
 }
 
@@ -23,7 +33,92 @@ class PeriodTrackerApp extends StatelessWidget {
           brightness: Brightness.dark,
         ),
       ),
-      home: const CalendarScreen(),
+      home: StreamBuilder<AuthState>(
+        stream: Supabase.instance.client.auth.onAuthStateChange,
+        builder: (context, snapshot) {
+          final event = snapshot.data?.event;
+          final session = Supabase.instance.client.auth.currentSession;
+
+          if (event == AuthChangeEvent.passwordRecovery) {
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              _showNewPasswordDialog(context);
+            });
+          }
+
+          if (session != null) {
+            return const CalendarScreen();
+          }
+          return const LoginScreen();
+        },
+      ),
+    );
+  }
+
+  void _showNewPasswordDialog(BuildContext context) {
+    final passController = TextEditingController();
+    bool isSaving = false;
+
+    showDialog(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogCtx) {
+        return StatefulBuilder(
+          builder: (ctx, setDialogState) {
+            return AlertDialog(
+              backgroundColor: const Color(0xFF1A1226),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(22),
+                side: const BorderSide(color: Color(0xFFE8A2C8), width: 0.8),
+              ),
+              title: const Text(
+                'Yeni Şifre Belirle',
+                style: TextStyle(color: Colors.white, fontSize: 18),
+              ),
+              content: TextField(
+                controller: passController,
+                obscureText: true,
+                style: const TextStyle(color: Colors.white),
+                decoration: InputDecoration(
+                  labelText: 'Yeni Şifre (En az 6 karakter)',
+                  labelStyle: TextStyle(color: Colors.white.withValues(alpha: 0.6)),
+                  prefixIcon: const Icon(Icons.lock_reset_rounded, color: Colors.white60),
+                  filled: true,
+                  fillColor: Colors.white.withValues(alpha: 0.05),
+                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(14)),
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: isSaving ? null : () => Navigator.pop(dialogCtx),
+                  child: const Text('İptal', style: TextStyle(color: Colors.white60)),
+                ),
+                ElevatedButton(
+                  onPressed: isSaving
+                      ? null
+                      : () async {
+                          final newPass = passController.text.trim();
+                          if (newPass.length < 6) return;
+                          setDialogState(() => isSaving = true);
+                          try {
+                            await Supabase.instance.client.auth.updateUser(
+                              UserAttributes(password: newPass),
+                            );
+                            if (dialogCtx.mounted) Navigator.pop(dialogCtx);
+                          } finally {
+                            if (dialogCtx.mounted) setDialogState(() => isSaving = false);
+                          }
+                        },
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFFD884B4),
+                    foregroundColor: const Color(0xFF160B1E),
+                  ),
+                  child: const Text('Kaydet'),
+                ),
+              ],
+            );
+          },
+        );
+      },
     );
   }
 }
@@ -636,6 +731,40 @@ class _CalendarScreenState extends State<CalendarScreen>
   }
 
   Future<void> _showWelcomeProfileDialog({bool isInitialSetup = false}) async {
+    if (!isInitialSetup) {
+      await Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) => ProfileScreen(
+            initialName: _userProfile?.name ?? '',
+            initialCycleLength: _userProfile?.defaultCycleLength ?? 28,
+            initialPeriodLength: _userProfile?.defaultPeriodDuration ?? 5,
+            initialBirthday: _userProfile?.birthDate,
+            accentColor: _selectedFlower.primaryGlow,
+            flowerName: _selectedFlower.name,
+            onSaveProfile: ({
+              required String name,
+              required int cycleLength,
+              required int periodLength,
+              DateTime? birthday,
+            }) async {
+              await DatabaseHelper.instance.saveUserProfile(
+                UserProfile(
+                  name: name,
+                  defaultCycleLength: cycleLength,
+                  defaultPeriodDuration: periodLength,
+                  birthDate: birthday,
+                ),
+              );
+              final updatedProfile = await DatabaseHelper.instance.getUserProfile();
+if (mounted) {
+  setState(() => _userProfile = updatedProfile);
+}
+            },
+          ),
+        ),
+      );
+      return;
+    }
     final nameController =
         TextEditingController(text: _userProfile?.name ?? '');
     DateTime? pickedBirthDate = _userProfile?.birthDate;
