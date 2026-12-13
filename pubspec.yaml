@@ -1,4 +1,4 @@
-﻿name: period_tracker
+name: period_tracker
 description: "A new Flutter project."
 # The following line prevents the package from being accidentally published to
 # pub.dev using `flutter pub publish`. This is preferred for private packages.
@@ -38,6 +38,7 @@ dependencies:
   sqflite: ^2.4.6
   sqflite_common_ffi: ^2.4.7
   path: ^1.9.1
+  supabase_flutter: ^2.18.5
 
 dev_dependencies:
   flutter_test:
